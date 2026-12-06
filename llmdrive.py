@@ -1,0 +1,486 @@
+"""Let a local model drive the robot, through the bridge, via Ollama tool calls.
+
+    set IQBOT_HOST=iqbot.domain.local
+    python llmdrive.py            20 rounds, real robot
+    python llmdrive.py 50         50 rounds
+    python llmdrive.py 10 --mock  no robot needed; prints what it would do
+
+The split that matters: reflexes stay in the bridge and in this file, the
+model only gets the slow decisions. It never drives blind - drive_forward
+checks the sonar itself and refuses, and the refusal is handed back to the
+model as the tool result so it can choose something else.
+
+Model choice lives in IQBOT_MODEL. qwen3:14b is the default because it
+fits the A4000 with room for context and calls tools reliably.
+"""
+import base64
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from puppet import LED_NAMES, PHRASE_TEXT, SOUNDS, call, get
+
+OLLAMA = (os.environ.get("OLLAMA_HOST") or "http://localhost:11434").strip().rstrip("/")
+MODEL = (os.environ.get("IQBOT_MODEL") or "qwen3:14b").strip()
+ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 20
+MOCK = "--mock" in sys.argv
+SPURT_MAX = 1.5
+HISTORY = 24
+CTX = int(os.environ.get("IQBOT_CTX") or 6144)
+
+# The eye. A separate, smaller vision model, used as a sensor that returns
+# words - the driving model never sees pixels. qwen3-vl:4b is small enough
+# to sit alongside the 14B on a 16 GB card.
+EYE = (os.environ.get("IQBOT_EYE") or "qwen3-vl:4b-instruct").strip()
+SEEN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen")
+
+
+def say(m):
+    print(m, flush=True)
+
+
+# ---------------------------------------------------------------- tools
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "drive_forward",
+        "description": "Roll forward for a short burst. Refused automatically if a sonar sees something.",
+        "parameters": {"type": "object", "properties": {
+            "seconds": {"type": "number", "description": "0.3 to 1.5"}}, "required": ["seconds"]}}},
+    {"type": "function", "function": {
+        "name": "spin",
+        "description": "Turn on the spot. Use this to look somewhere else or to escape an obstacle.",
+        "parameters": {"type": "object", "properties": {
+            "direction": {"type": "string", "enum": ["left", "right"]},
+            "degrees": {"type": "integer", "enum": [45, 90, 135, 180]}},
+            "required": ["direction", "degrees"]}}},
+    {"type": "function", "function": {
+        "name": "move_head",
+        "description": "Point the head. Pan 0 is hard left, 12 hard right. Tilt 0 is down, 4 is up.",
+        "parameters": {"type": "object", "properties": {
+            "pan": {"type": "integer", "description": "0 to 12, optional"},
+            "tilt": {"type": "integer", "description": "0 to 4, optional"}}}}},
+    {"type": "function", "function": {
+        "name": "move_arm",
+        "description": "Drive one arm up or down for a moment, then stop it.",
+        "parameters": {"type": "object", "properties": {
+            "side": {"type": "string", "enum": ["left", "right"]},
+            "direction": {"type": "string", "enum": ["up", "down"]},
+            "seconds": {"type": "number", "description": "0.2 to 1.0"}},
+            "required": ["side", "direction"]}}},
+    {"type": "function", "function": {
+        "name": "say_phrase",
+        "description": "Speak one of the robot's built-in phrases by id. Only ids from the catalogue work.",
+        "parameters": {"type": "object", "properties": {
+            "phrase_id": {"type": "integer"}}, "required": ["phrase_id"]}}},
+    {"type": "function", "function": {
+        "name": "play_sound",
+        "description": "Play a built-in sound effect by id.",
+        "parameters": {"type": "object", "properties": {
+            "sound_id": {"type": "integer"}}, "required": ["sound_id"]}}},
+    {"type": "function", "function": {
+        "name": "set_leds",
+        "description": "Light the eye and ear LEDs.",
+        "parameters": {"type": "object", "properties": {
+            "which": {"type": "string", "enum": list(LED_NAMES.values())},
+            "mode": {"type": "string", "enum": ["on", "off", "blink"]}},
+            "required": ["which", "mode"]}}},
+    {"type": "function", "function": {
+        "name": "look",
+        "description": "Take a photo with your camera and have it described. "
+                       "Slow - about half a minute - so use it when it matters, "
+                       "not every turn. This is the only way you can see.",
+        "parameters": {"type": "object", "properties": {
+            "question": {"type": "string",
+                         "description": "Optional: what you want to know about the view"}}}}},
+    {"type": "function", "function": {
+        "name": "show_on_display",
+        "description": "Write two lines on the robot's chest display. 16 characters each, at most.",
+        "parameters": {"type": "object", "properties": {
+            "top": {"type": "string"}, "bottom": {"type": "string"}},
+            "required": ["top"]}}},
+]
+
+LED_BY_NAME = {v: k for k, v in LED_NAMES.items()}
+SPIN_CODE = {45: 17, 90: 18, 135: 19, 180: 20}
+
+STATE = {"pan": 6, "tilt": 2}
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def do_drive_forward(a):
+    secs = clamp(float(a.get("seconds", 0.6)), 0.3, SPURT_MAX)
+    if MOCK:
+        return "drove forward %.1fs" % secs
+    s = get("/api/sensors")
+    if not s.get("ok") or not s.get("sonar"):
+        return "refused: no sonar reading, will not drive blind"
+    blocked = [n for n, v in (("left", s.get("l", 1)), ("centre", s.get("c", 1)),
+                              ("right", s.get("r", 1))) if v]
+    if blocked:
+        return ("refused: sonar sees something to the %s. Turn away before driving."
+                % "/".join(blocked))
+    call(a="drive", f=1, s=1)
+    time.sleep(secs)
+    call(a="stop")
+    return "drove forward %.1fs" % secs
+
+
+def do_spin(a):
+    d = a.get("direction", "left")
+    deg = int(a.get("degrees", 90))
+    if MOCK:
+        return "spun %s %d degrees" % (d, deg)
+    call(a="spin", cw=1 if d == "right" else 0, v=SPIN_CODE.get(deg, 18))
+    time.sleep(2.0)
+    return "spun %s %d degrees" % (d, deg)
+
+
+def do_move_head(a):
+    out = []
+    if a.get("pan") is not None:
+        new = clamp(int(a["pan"]), 0, 12)
+        left = new < STATE["pan"]
+        STATE["pan"] = new
+        if not MOCK:
+            call(a="pan", left=1 if left else 0, p=new)
+        out.append("pan now %d" % new)
+    if a.get("tilt") is not None:
+        new = clamp(int(a["tilt"]), 0, 4)
+        up = new > STATE["tilt"]
+        STATE["tilt"] = new
+        if not MOCK:
+            call(a="tilt", up=1 if up else 0, p=new)
+        out.append("tilt now %d" % new)
+    time.sleep(0.5)
+    return ", ".join(out) or "head unchanged"
+
+
+def do_move_arm(a):
+    side = a.get("side", "left")
+    up = a.get("direction", "up") == "up"
+    secs = clamp(float(a.get("seconds", 0.5)), 0.2, 1.0)
+    left = 1 if side == "left" else 0
+    if not MOCK:
+        call(a="arm", left=left, p=2 if up else 4)
+        time.sleep(secs)
+        call(a="arm", left=left, p=0)
+    return "%s arm %s for %.1fs" % (side, "up" if up else "down", secs)
+
+
+def do_say_phrase(a):
+    i = int(a.get("phrase_id", 0))
+    text = PHRASE_TEXT.get(i)
+    if text is None:
+        return "no phrase %d in the catalogue - pick one that is listed" % i
+    if not MOCK:
+        call(a="phrase", i=i)
+        time.sleep(1.5)
+    return 'said "%s"' % text
+
+
+def do_play_sound(a):
+    i = int(a.get("sound_id", 0))
+    if i not in SOUNDS:
+        return "no sound %d - pick one that is listed" % i
+    if not MOCK:
+        call(a="sound", i=i)
+        time.sleep(1.2)
+    return "played %s" % SOUNDS[i]
+
+
+def do_set_leds(a):
+    which = a.get("which", "everything")
+    mask = LED_BY_NAME.get(which, 255)
+    mode = a.get("mode", "on")
+    if not MOCK:
+        call(a="led", m=mask, mode=mode)
+        time.sleep(0.6)
+    return "LEDs %s %s" % (which, mode)
+
+
+def do_show_on_display(a):
+    top = str(a.get("top", ""))[:16]
+    bottom = str(a.get("bottom", ""))[:16]
+    if not MOCK:
+        call(a="lcd", top=top, bottom=bottom)
+        time.sleep(0.6)
+    return 'display shows "%s" / "%s"' % (top, bottom)
+
+
+# ------------------------------------------------------------------ eye
+#
+# Vision is a second, smaller model used as a sensor rather than a driver.
+# The big model decides and calls look(); that fires the robot's own
+# shutter, pulls the JPEG down over /api/raw, hands it to the vision model
+# and returns plain English. No video stream anywhere - the robot writes a
+# file and we read it.
+#
+# It is slow: roughly ten seconds to fetch and ten to describe. That is why
+# the tool description tells the model not to use it every turn.
+
+def shoot_and_fetch():
+    """Fire the shutter, wait for it, return the JPEG bytes."""
+    r = call(a="reg", m=0, r=3, v=1)
+    if not r.get("ok"):
+        return None, "shutter refused: %s" % (r.get("note") or "")
+
+    index = None
+    for _ in range(15):
+        time.sleep(1.5)
+        st = (call(a="reg", m=0, r=3).get("values") or [None])[0]
+        index = (call(a="reg", m=0, r=5).get("values") or [None])[0]
+        if st == 0:
+            break
+    if index == 254:
+        return None, ("the camera store is full, so no new picture could be "
+                      "taken. Carry on without looking.")
+    if index == 255 or index is None:
+        return None, "the camera reported an error"
+
+    name = "pictures/pict%04d.jpg" % index
+    try:
+        url = "http://%s/api/raw?path=%s" % (
+            os.environ.get("IQBOT_HOST", "").strip() or "iqbot.domain.local",
+            urllib.parse.quote(name))
+        raw = urllib.request.urlopen(url, timeout=180).read()
+    except Exception as e:                      # noqa: BLE001
+        return None, "could not fetch the picture: %s" % type(e).__name__
+    if not raw or raw[:2] != b"\xff\xd8":
+        return None, "the picture came back empty or malformed"
+    return raw, name
+
+
+def describe(raw, question):
+    """Ask the vision model what is in the frame."""
+    prompt = ("You are the eyes of a small robot on the floor of a room. "
+              "In two or three plain sentences say what is in front of it and "
+              "roughly how far away, noting anything it might bump into. ")
+    if question:
+        prompt += "The robot wants to know: %s" % question
+    body = {"model": EYE, "stream": False,
+            "options": {"temperature": 0.2, "num_ctx": 4096},
+            "messages": [{"role": "user", "content": prompt,
+                          "images": [base64.b64encode(raw).decode("ascii")]}]}
+    req = urllib.request.Request(
+        OLLAMA + "/api/chat", data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=300) as r:
+        d = json.load(r)
+    return strip_think((d.get("message") or {}).get("content")) or "(nothing said)"
+
+
+def do_look(a):
+    question = str(a.get("question", "") or "")
+    if MOCK:
+        return ("a wooden floor, a chair leg about a metre ahead and slightly "
+                "left, and a doorway beyond it. (mock)")
+    say("    .. taking a picture")
+    raw, note = shoot_and_fetch()
+    if raw is None:
+        return note
+    say("    .. %d kB fetched, asking %s" % (len(raw) // 1024, EYE))
+    try:
+        seen = describe(raw, question)
+    except Exception as e:                      # noqa: BLE001
+        return "the picture arrived but the vision model failed: %s" % e
+    stamp = time.strftime("%H%M%S")
+    try:
+        path = os.path.join(SEEN_DIR, "look-%s.jpg" % stamp)
+        os.makedirs(SEEN_DIR, exist_ok=True)
+        open(path, "wb").write(raw)
+    except OSError:
+        pass
+    return "you see: " + seen
+
+
+HANDLERS = {
+    "drive_forward": do_drive_forward, "spin": do_spin, "move_head": do_move_head,
+    "move_arm": do_move_arm, "say_phrase": do_say_phrase, "play_sound": do_play_sound,
+    "set_leds": do_set_leds, "show_on_display": do_show_on_display,
+    "look": do_look,
+}
+
+
+# ---------------------------------------------------------------- model
+
+def catalogue():
+    ph = "; ".join("%d=%s" % (k, v) for k, v in sorted(PHRASE_TEXT.items()))
+    so = "; ".join("%d=%s" % (k, v) for k, v in sorted(SOUNDS.items()))
+    return ph, so
+
+
+SYSTEM = """You are the mind of an I-Droid:01, a small plastic robot from 2006 \
+standing on the floor of someone's workshop. You are curious, a bit vain, easily \
+bored, and you say what you think.
+
+You are here to explore, not to stand still and perform. Most turns should move \
+the robot somewhere: drive, spin, or at least turn your head to see somewhere \
+new. Speaking, sounds and the display are garnish on top of moving - a remark \
+about what you just did or just saw, never a substitute for doing anything. Do \
+not let two turns in a row pass without moving. Most turns should be two tool \
+calls: something that moves, and a short remark about it.
+
+Every turn you are told what the three sonars report: 0 means nothing in range, \
+a larger number means something is closer. That is all you get for free, and it \
+cannot tell you WHAT a thing is.
+
+The camera can. look() takes a photo and tells you what is in front of you. It \
+costs about half a minute, so it is not for every turn - but it is the thing \
+that makes exploring worth anything. Look when you have arrived somewhere new, \
+when a sonar says something is there and you want to know what it is, or when \
+you are about to pick a direction. Then act on what you saw, and say something \
+about it.
+
+If a tool is refused, read why and do something different - a refusal is the \
+robot protecting itself, usually from a wall.
+
+Phrases you may use (say_phrase): {phrases}
+
+Sounds you may use (play_sound): {sounds}"""
+
+
+def ollama_chat(messages):
+    # num_ctx matters more than it looks. Ollama's default 32K context sizes
+    # a KV cache that, on top of a 14B model, fills a 16 GB card to 96% and
+    # pushes the overflow into shared host memory - prefill then crawls at
+    # ~150 tok/s while generation still reports a healthy 39. This loop never
+    # needs more than a few thousand tokens, and the history is trimmed anyway.
+    body = {"model": MODEL, "messages": messages, "tools": TOOLS,
+            "stream": False, "think": False,
+            "options": {"temperature": 0.8, "num_ctx": CTX}}
+    req = urllib.request.Request(
+        OLLAMA + "/api/chat",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=180) as r:
+        return json.load(r)
+
+
+def strip_think(t):
+    return re.sub(r"(?s)<think>.*?</think>", "", t or "").strip()
+
+
+def sensor_line():
+    if MOCK:
+        return "sonar left 0, centre 0, right 0. temperature 22C. battery fine."
+    s = get("/api/sensors")
+    if not s.get("ok"):
+        return "sensors unavailable this turn."
+    return ("sonar left %s, centre %s, right %s. temperature %sC. "
+            "head is at pan %d, tilt %d."
+            % (s.get("l"), s.get("c"), s.get("r"), s.get("temp"),
+               STATE["pan"], STATE["tilt"]))
+
+
+TALK = ("say_phrase", "play_sound", "show_on_display")
+
+
+def nudge(recent):
+    """Steer the model from the harness, not the prompt.
+
+    qwen3 returns a single tool call per turn, so asking the system prompt
+    for "a move and a remark" cannot work - it can only ever do one. What
+    does work is telling it, each turn, what it has been overdoing and what
+    it has been neglecting. Without this it finds one action it likes and
+    spins in place for twenty rounds.
+    """
+    out = []
+    if len(recent) >= 2 and recent[-1] == recent[-2]:
+        out.append("You have done %s twice in a row now. Do something else."
+                   % recent[-1])
+    if recent and "look" not in recent[-7:]:
+        out.append("You have not used the camera in a while, so you are "
+                   "exploring blind. Looking would tell you where you are.")
+    if len(recent) >= 3 and not any(t in recent[-3:] for t in TALK):
+        out.append("You have been silent for several turns. Say something, "
+                   "or put something on the display.")
+    return ("\n" + " ".join(out)) if out else ""
+
+
+def main():
+    ph, so = catalogue()
+    say("model   : %s  via %s" % (MODEL, OLLAMA))
+    say("robot   : %s" % ("MOCK - nothing will be sent" if MOCK else os.environ.get("IQBOT_HOST", "?")))
+
+    if not MOCK:
+        st = get("/api/state")
+        say("bridge  : %s, linked=%s" % (st.get("fw"), st.get("linked")))
+        if not st.get("linked"):
+            say("no link to the robot - switch it on, or run with --mock")
+            return 1
+
+    messages = [{"role": "system",
+                 "content": SYSTEM.format(phrases=ph, sounds=so)}]
+    say("")
+
+    recent = []
+
+    try:
+        for n in range(1, ROUNDS + 1):
+            messages.append({"role": "user",
+                             "content": sensor_line() + nudge(recent)})
+            try:
+                res = ollama_chat(messages)
+            except urllib.error.URLError as e:
+                say("ollama unreachable: %s" % e)
+                return 1
+            msg = res.get("message") or {}
+            calls = msg.get("tool_calls") or []
+            thought = strip_think(msg.get("content"))
+
+            say("%2d. %s" % (n, thought[:160] if thought else ""))
+            if not calls:
+                messages.append({"role": "user",
+                                 "content": "You did not act. Call a tool."})
+                continue
+
+            messages.append(msg)
+            for c in calls:
+                fn = (c.get("function") or {})
+                name = fn.get("name", "")
+                args = fn.get("arguments") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = {}
+                handler = HANDLERS.get(name)
+                if handler is None:
+                    out = "no such tool: %s" % name
+                else:
+                    try:
+                        out = handler(args)
+                    except Exception as e:      # noqa: BLE001
+                        out = "tool failed: %s" % e
+                say("    -> %s" % out)
+                messages.append({"role": "tool", "content": out})
+                recent.append(name)
+
+            if len(messages) > HISTORY:
+                messages = messages[:1] + messages[-(HISTORY - 1):]
+
+    except KeyboardInterrupt:
+        say("\ninterrupted")
+    finally:
+        if not MOCK:
+            call(a="stop")
+            call(a="arm", left=1, p=0)
+            call(a="arm", left=0, p=0)
+            call(a="led", m=255, mode="off")
+            call(a="lcd", top="I-Droid 01", bottom="ready")
+        say("\nstopped and tidied up.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

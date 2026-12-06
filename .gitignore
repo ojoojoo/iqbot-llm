@@ -1,0 +1,22 @@
+# Pictures the robot took. These are photographs of the inside of someone's
+# home and workshop. Keep them, look at them, do not publish them.
+camera-roll/
+seen/
+*.jpg
+*.jpeg
+
+# Scratch output from the pre-push scan; it is a copy of a diff and will
+# happily contain anything the diff contained.
+staged.txt
+msg.txt
+
+# Anything carrying a real network address, name or credential.
+# local.cmd holds your robot's hostname; local.names holds the words
+# stagedscan.py should refuse to let you publish.
+secrets.*
+local.*
+
+# Build and diagnostic output
+*.log
+__pycache__/
+*.pyc
