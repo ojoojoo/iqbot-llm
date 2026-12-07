@@ -110,12 +110,49 @@ Everything is overridable from the environment:
 
 ## The tools the model is given
 
-`drive_forward` · `spin` · `move_head` · `move_arm` · `say_phrase` ·
-`play_sound` · `set_leds` · `look` · `show_on_display`
+| family | tools |
+|---|---|
+| moving | `drive_forward` `spin` |
+| gesturing | `move_head` `move_arm` `set_posture` |
+| lights | `set_leds` `set_body_lights` `set_tool_light` |
+| noise | `say_phrase` `play_sound` `show_on_display` |
+| seeing | `look` |
 
 `say_phrase` and `play_sound` draw on the robot's own 2006 speech and
 sound ROM, so it is limited to things the factory thought a robot should
 say. This is a feature.
+
+**The families are the point.** A model handed twelve tools finds one it
+likes — driving, always driving — and never touches the rest; the first
+version of this spent twenty rounds spinning right and said nothing at
+all. The nudges work on families rather than tool names, so what the
+model is told each turn is "you have not moved your head, arms or body in
+a while" rather than "be more varied", which is not advice anything can
+act on.
+
+## What the robot does without being asked
+
+Three reflexes are switched on at startup and then left alone, because a
+round trip through a language model is far too slow to be a reflex:
+
+* **Obstacle avoidance** — base register 5, bit 0, with bit 1 powering the
+  sonar. This is the 2006 firmware's own behaviour: it steers away from
+  what the sonar sees without consulting anyone. The sonar guard inside
+  `drive_forward` is a *second*, independent layer that refuses to issue a
+  bad command at all. Keep both. The model can be slow or wrong, and the
+  robot is the thing that has to live with the result.
+* **The sound follower** — head register 8, bit 7, with bit 6 feeding the
+  microphone. The head turns toward a noise by itself.
+* **Touch and sound direction** — head register 9 carries both at once and
+  **clears on read**, so each turn's report says what happened since the
+  last one: bit 0 is the touch sensor, bits 1-3 are which of seven
+  directions a sound came from. Both are fed to the model in the sensor
+  line, and the prompt tells it that a touch is a person asking for
+  attention and is the one thing it must never ignore.
+
+`captest.py` and `headtest.py` in iqbot-bridge exercise all of this
+against the real robot, which is how each register above was confirmed
+rather than assumed.
 
 ## Costs, measured
 

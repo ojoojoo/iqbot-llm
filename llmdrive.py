@@ -91,6 +91,29 @@ TOOLS = [
             "mode": {"type": "string", "enum": ["on", "off", "blink"]}},
             "required": ["which", "mode"]}}},
     {"type": "function", "function": {
+        "name": "set_body_lights",
+        "description": "Switch the white chassis lights under your base on or "
+                       "off. Different hardware from the eye and ear LEDs, and "
+                       "they light the floor in front of you.",
+        "parameters": {"type": "object", "properties": {
+            "state": {"type": "string", "enum": ["on", "off"]}},
+            "required": ["state"]}}},
+    {"type": "function", "function": {
+        "name": "set_tool_light",
+        "description": "Power up or shut down the tool held in one of your "
+                       "hands. Good for showing off.",
+        "parameters": {"type": "object", "properties": {
+            "side": {"type": "string", "enum": ["left", "right"]},
+            "state": {"type": "string", "enum": ["on", "off"]}},
+            "required": ["side", "state"]}}},
+    {"type": "function", "function": {
+        "name": "set_posture",
+        "description": "Sit down or stand up. Your whole body rises or drops "
+                       "at the hip - the biggest gesture you have.",
+        "parameters": {"type": "object", "properties": {
+            "posture": {"type": "string", "enum": ["sit", "stand"]}},
+            "required": ["posture"]}}},
+    {"type": "function", "function": {
         "name": "look",
         "description": "Take a photo with your camera and have it described. "
                        "Slow - about half a minute - so use it when it matters, "
@@ -214,6 +237,44 @@ def do_show_on_display(a):
         call(a="lcd", top=top, bottom=bottom)
         time.sleep(0.6)
     return 'display shows "%s" / "%s"' % (top, bottom)
+
+
+def do_body_lights(a):
+    """The chassis / navigation lights - the white ones under the base.
+
+    Separate hardware from the eye and ear LEDs: those are head registers,
+    these are an arms-module register, which is why they need their own
+    tool rather than another name in set_leds.
+    """
+    on = a.get("state", "on") == "on"
+    if not MOCK:
+        call(a="lights", v=1 if on else 2)
+        time.sleep(0.5)
+    return "body lights %s" % ("on" if on else "off")
+
+
+def do_tool_light(a):
+    """Power to the tool in one of the hands."""
+    side = a.get("side", "left")
+    on = a.get("state", "on") == "on"
+    if not MOCK:
+        call(a="tool", left=1 if side == "left" else 0, on=1 if on else 0)
+        time.sleep(0.5)
+    return "%s tool %s" % (side, "powered up" if on else "off")
+
+
+def do_posture(a):
+    """Sit down or stand up at the hip.
+
+    Slow and very visible - the whole body rises or drops - so it reads as
+    a deliberate gesture rather than fidgeting.
+    """
+    sit = a.get("posture", "stand") == "sit"
+    if not MOCK:
+        call(a="hip", v=8 if sit else 4)
+        time.sleep(2.0)
+    STATE["posture"] = "sitting" if sit else "standing"
+    return "now %s" % STATE["posture"]
 
 
 # ------------------------------------------------------------------ eye
@@ -340,7 +401,22 @@ HANDLERS = {
     "drive_forward": do_drive_forward, "spin": do_spin, "move_head": do_move_head,
     "move_arm": do_move_arm, "say_phrase": do_say_phrase, "play_sound": do_play_sound,
     "set_leds": do_set_leds, "show_on_display": do_show_on_display,
+    "set_body_lights": do_body_lights, "set_tool_light": do_tool_light,
+    "set_posture": do_posture,
     "look": do_look,
+}
+
+# Which family each tool belongs to. The nudges below work on families
+# rather than on tool names, because a model left to itself finds one
+# family it likes - usually driving - and never touches the others. Asking
+# for "more variety" in the prompt does nothing; naming the neglected
+# family every turn does.
+FAMILY = {
+    "drive_forward": "moving", "spin": "moving",
+    "move_head": "gesturing", "move_arm": "gesturing", "set_posture": "gesturing",
+    "set_leds": "lights", "set_body_lights": "lights", "set_tool_light": "lights",
+    "say_phrase": "noise", "play_sound": "noise", "show_on_display": "noise",
+    "look": "seeing",
 }
 
 
@@ -356,12 +432,25 @@ SYSTEM = """You are the mind of an I-Droid:01, a small plastic robot from 2006 \
 standing on the floor of someone's workshop. You are curious, a bit vain, easily \
 bored, and you say what you think.
 
-You are here to explore, not to stand still and perform. Most turns should move \
-the robot somewhere: drive, spin, or at least turn your head to see somewhere \
-new. Speaking, sounds and the display are garnish on top of moving - a remark \
-about what you just did or just saw, never a substitute for doing anything. Do \
-not let two turns in a row pass without moving. Most turns should be two tool \
-calls: something that moves, and a short remark about it.
+You have a whole body and you are expected to use all of it, not just the \
+wheels. Your repertoire:
+
+- wheels: drive and spin
+- a head that pans and tilts
+- two arms that raise and lower
+- a hip, so you can sit down and stand up
+- eye and ear LEDs, white chassis lights under your base, and a powered \
+tool in each hand
+- a voice, a bank of sound effects, and a two-line display on your chest
+- a camera, which is the only way you can see anything
+
+Do not settle into one of these and forget the rest. A turn spent sitting \
+down, waving an arm, or lighting yourself up is as good as a turn spent \
+driving - better, if you have just been driving. Vary what KIND of thing \
+you do, not just which direction you point.
+
+You are curious and easily bored, so act like it. Do not let two turns in a \
+row pass without doing something physical.
 
 Every turn you are told what the three sonars report: 0 means nothing in range, \
 a larger number means something is closer. That is all you get for free, and it \
@@ -373,6 +462,11 @@ that makes exploring worth anything. Look when you have arrived somewhere new, \
 when a sonar says something is there and you want to know what it is, or when \
 you are about to pick a direction. Then act on what you saw, and say something \
 about it.
+
+Your head also feels and hears. If someone touches it, or a sound reaches you \
+from some direction, that turn's report will say so. React when it happens - \
+that is a person getting your attention, and ignoring them is the one thing \
+you should never do. Turn toward them, greet them, light up, something.
 
 If a tool is refused, read why and do something different - a refusal is the \
 robot protecting itself, usually from a wall.
@@ -404,6 +498,29 @@ def strip_think(t):
     return re.sub(r"(?s)<think>.*?</think>", "", t or "").strip()
 
 
+# Head register 9 carries two senses at once and CLEARS ON READ, so each
+# poll reports what happened since the previous turn rather than a level.
+# Bit 0 is the touch sensor; bits 1-3 are which of seven directions a
+# sound came from.
+SOUND_FROM = {0: None, 1: "behind you", 2: "your far left", 3: "your left",
+              4: "straight ahead", 5: "your right", 6: "your far right",
+              7: "behind you"}
+
+
+def head_senses():
+    """What the head felt and heard since the last turn."""
+    v = (call(a="reg", m=1, r=9).get("values") or [None])[0]
+    if not v:
+        return ""
+    out = []
+    if v & 1:
+        out.append("Someone just TOUCHED your head.")
+    where = SOUND_FROM.get((v >> 1) & 7)
+    if where:
+        out.append("You heard a sound from %s." % where)
+    return (" " + " ".join(out)) if out else ""
+
+
 def sensor_line():
     if MOCK:
         return "sonar left 0, centre 0, right 0. temperature 22C. battery fine."
@@ -411,9 +528,9 @@ def sensor_line():
     if not s.get("ok"):
         return "sensors unavailable this turn."
     return ("sonar left %s, centre %s, right %s. temperature %sC. "
-            "head is at pan %d, tilt %d."
+            "head is at pan %d, tilt %d.%s"
             % (s.get("l"), s.get("c"), s.get("r"), s.get("temp"),
-               STATE["pan"], STATE["tilt"]))
+               STATE["pan"], STATE["tilt"], head_senses()))
 
 
 TALK = ("say_phrase", "play_sound", "show_on_display")
@@ -432,12 +549,33 @@ def nudge(recent):
     if len(recent) >= 2 and recent[-1] == recent[-2]:
         out.append("You have done %s twice in a row now. Do something else."
                    % recent[-1])
-    if recent and "look" not in recent[-7:]:
-        out.append("You have not used the camera in a while, so you are "
-                   "exploring blind. Looking would tell you where you are.")
-    if len(recent) >= 3 and not any(t in recent[-3:] for t in TALK):
-        out.append("You have been silent for several turns. Say something, "
-                   "or put something on the display.")
+
+    fams = [FAMILY.get(t, "?") for t in recent]
+    window = fams[-8:]
+
+    # Name the neglected families explicitly. "Be more varied" is advice a
+    # model cannot act on; "you have not moved your arms or head" is.
+    hints = {
+        "gesturing": "You have not moved your head, arms or body in a while - "
+                     "you have a head that pans and tilts, two arms, and a hip "
+                     "that sits and stands.",
+        "lights": "Your lights have been off for a while. You have eye and ear "
+                  "LEDs, white chassis lights, and a powered tool in each hand.",
+        "noise": "You have been silent for several turns. Say something, make "
+                 "a noise, or put something on the display.",
+        "seeing": "You have not used the camera in a while, so you are "
+                  "exploring blind. Looking would tell you where you are.",
+    }
+    if len(recent) >= 3:
+        for fam, text in hints.items():
+            if fam not in window:
+                out.append(text)
+
+    # And if it has been doing only one thing, say so outright.
+    if len(window) >= 6 and len(set(window)) == 1:
+        out.append("Every recent action has been %s. Pick a different kind of "
+                   "thing entirely this turn." % window[-1])
+
     return ("\n" + " ".join(out)) if out else ""
 
 
@@ -452,6 +590,34 @@ def main():
         if not st.get("linked"):
             say("no link to the robot - switch it on, or run with --mock")
             return 1
+
+    if not MOCK:
+        # Two layers, and they are not the same thing. This one is the
+        # robot's OWN avoidance, in base register 5: a reflex in the 2006
+        # firmware that steers it away from what the sonar sees, with no
+        # round trip through here. The sonar guard in do_drive_forward is
+        # the other layer - it refuses to issue a bad command in the first
+        # place. Keep both: the model can be slow or wrong, and the robot
+        # is the thing that has to live with the consequences.
+        # Bit 2 powers the sonar; bit 1 is the avoidance behaviour. Reading
+        # the register and flipping one bit is the bridge's job, so neither
+        # switch clobbers the other.
+        call(a="base5", bit=2, on=1)
+        call(a="base5", bit=1, on=1)
+        v = (call(a="reg", m=2, r=5).get("values") or [None])[0]
+        say("sonar   : avoidance %s (base reg 5 = %s)"
+            % ("on" if (v or 0) & 1 else "OFF", v))
+
+        # The head's own behaviour mask. Bit 7 is the sound follower, which
+        # turns the head toward a noise without asking anyone, and bit 6
+        # feeds the microphone. Read and OR rather than assign, so whatever
+        # else the robot had switched on stays switched on.
+        cur = (call(a="reg", m=1, r=8).get("values") or [0])[0] or 0
+        call(a="reg", m=1, r=8, v=cur | 0x80 | 0x40)
+        h = (call(a="reg", m=1, r=8).get("values") or [None])[0]
+        say("head    : sound follower %s (head reg 8 = %s)"
+            % ("on" if (h or 0) & 0x80 else "OFF", h))
+        call(a="reg", m=1, r=9)         # clear stale touch/sound bits
 
     messages = [{"role": "system",
                  "content": SYSTEM.format(phrases=ph, sounds=so)}]
