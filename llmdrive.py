@@ -227,8 +227,33 @@ def do_show_on_display(a):
 # It is slow: roughly ten seconds to fetch and ten to describe. That is why
 # the tool description tells the model not to use it every turn.
 
-def shoot_and_fetch():
+PURGE_SLOT = int(os.environ.get("IQBOT_PURGE_SLOT") or 8)
+_purged = False
+
+
+def purge_camera():
+    """Free the camera's scratch slots by running a program on the robot.
+
+    The robot caps the camera at 50 files and the transfer protocol has no
+    delete, so a full store used to end vision for the rest of the session -
+    every later look() came back refused and the model drove blind. A user
+    program runs as root and can unlink, so examples/picpurge.c is compiled
+    into a slot once and triggered with one call from here.
+
+    It only ever clears slots 1-30, which are this driver's own spent
+    photographs. Anything above that is the owner's and is never touched.
+    """
+    r = call(a="prog", act="run", slot=PURGE_SLOT)
+    if not r.get("ok"):
+        return False
+    time.sleep(3.0)
+    return True
+
+
+def shoot_and_fetch(_retry=True):
     """Fire the shutter, wait for it, return the JPEG bytes."""
+    global _purged
+
     r = call(a="reg", m=0, r=3, v=1)
     if not r.get("ok"):
         return None, "shutter refused: %s" % (r.get("note") or "")
@@ -241,6 +266,15 @@ def shoot_and_fetch():
         if st == 0:
             break
     if index == 254:
+        # Register 5 latches at 254 and only corrects on the next successful
+        # shot, so clear the slots and take the picture again rather than
+        # believing the register. Once per run: if it is still full after a
+        # purge, something is wrong that retrying will not fix.
+        if _retry and not _purged:
+            _purged = True
+            say("    .. camera full, clearing the scratch slots")
+            if purge_camera():
+                return shoot_and_fetch(_retry=False)
         return None, ("the camera store is full, so no new picture could be "
                       "taken. Carry on without looking.")
     if index == 255 or index is None:

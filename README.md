@@ -129,6 +129,24 @@ say. This is a feature.
 The camera is slow because the robot's link is slow, not because the
 vision model is. Budget one look every five or six turns.
 
+**The camera fills up, and the driver now clears it itself.** The robot
+holds 50 pictures and the transfer protocol has no delete, so a long run
+used to end its own eyesight: once the store was full every later look()
+came back refused and the model drove the rest of the session blind.
+
+`examples/picpurge.c` in iqbot-bridge is compiled into a program slot on
+the robot once, and `look()` triggers it when a shot is refused, then
+retries the shot. It clears slots 1-30 only — this driver's own spent
+photographs, already turned into sentences and discarded. Anything above
+slot 30 belongs to whoever owns the robot and is never touched.
+
+```
+set IQBOT_PURGE_SLOT=8      which program slot holds picpurge
+```
+
+If that slot holds something else, point the variable elsewhere or the
+purge is simply skipped and look() reports the store as full, as before.
+
 ## Files
 
 | | |
