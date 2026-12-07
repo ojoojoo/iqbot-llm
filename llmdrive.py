@@ -292,6 +292,24 @@ PURGE_SLOT = int(os.environ.get("IQBOT_PURGE_SLOT") or 8)
 _purged = False
 
 
+def base_wedged():
+    """Has the robot's base module stopped actuating?
+
+    Seen in the wild: the base acknowledges every register write and turns
+    nothing. The wheels, the hip and the sonar all go at once, because all
+    three are the base module, while the head and arms - different modules
+    - carry on as though nothing is wrong. Commands keep returning ok, so
+    without this check the driver reports "drove forward 1.0s" for the rest
+    of the run while the robot stands still.
+
+    The tell is the hip register. It reads a sane position value when the
+    module is alive (24 observed) and 128 when it is wedged. Only a power
+    cycle clears it; nothing that can be sent over the link brings it back.
+    """
+    v = (call(a="reg", m=2, r=9).get("values") or [None])[0]
+    return v == 128, v
+
+
 def purge_camera():
     """Free the camera's scratch slots by running a program on the robot.
 
@@ -641,6 +659,17 @@ def main():
             % ("on" if (h or 0) & 0x80 else "OFF", h))
         call(a="reg", m=1, r=9)         # clear stale touch/sound bits
 
+        wedged, hipval = base_wedged()
+        say("base    : %s (hip reg = %s)"
+            % ("WEDGED - power-cycle the robot" if wedged else "ok", hipval))
+        if wedged:
+            say("")
+            say("The base module is acknowledging commands and actuating")
+            say("nothing. The wheels, hip and sonar are all dead; the head")
+            say("and arms will still work, which makes it look fine.")
+            say("Switch the robot off and on again, then rerun this.")
+            return 1
+
     messages = [{"role": "system",
                  "content": SYSTEM.format(phrases=ph, sounds=so)}]
     say("")
@@ -690,6 +719,19 @@ def main():
 
             if len(messages) > HISTORY:
                 messages = messages[:1] + messages[-(HISTORY - 1):]
+
+            # The base can wedge mid-run, and it does so silently: every
+            # command still returns ok. Catch it rather than narrating an
+            # hour of imaginary driving.
+            if n % 10 == 0 and not MOCK:
+                wedged, hipval = base_wedged()
+                if wedged:
+                    say("")
+                    say("    !! the base module has stopped actuating "
+                        "(hip reg = %s)." % hipval)
+                    say("    Wheels, hip and sonar are dead; head and arms")
+                    say("    still work. Power-cycle the robot to clear it.")
+                    break
 
     except KeyboardInterrupt:
         say("\ninterrupted")
