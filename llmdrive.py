@@ -139,6 +139,39 @@ def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+# A sonar channel that reads the same non-zero figure no matter what is in
+# front of it is not seeing an obstacle, it is seeing something fixed - the
+# breadboard overhanging its own sensor, or a dead channel latched high.
+# Treating that as a wall means refusing to drive for the whole session,
+# which is exactly what happened: centre sat at 23 in an empty room while
+# left and right moved correctly between 0 and 23 as a hand came and went.
+#
+# calibrate_sonar() samples a few times at startup and marks any channel
+# that never reads zero as unusable, so the guard stops believing it.
+SONAR_BASE = {}
+SONAR_DEAD = set()
+
+
+def calibrate_sonar(samples=4):
+    seen = {"l": [], "c": [], "r": []}
+    for i in range(samples):
+        s = get("/api/sensors")
+        if s.get("ok"):
+            for k in seen:
+                v = s.get(k)
+                if isinstance(v, int):
+                    seen[k].append(v)
+        if i < samples - 1:
+            time.sleep(0.8)
+    for k, vals in seen.items():
+        if not vals:
+            continue
+        SONAR_BASE[k] = min(vals)
+        if min(vals) > 0:
+            SONAR_DEAD.add(k)
+    return seen
+
+
 def do_drive_forward(a):
     secs = clamp(float(a.get("seconds", 0.6)), 0.3, SPURT_MAX)
     if MOCK:
@@ -146,8 +179,18 @@ def do_drive_forward(a):
     s = get("/api/sensors")
     if not s.get("ok") or not s.get("sonar"):
         return "refused: no sonar reading, will not drive blind"
-    blocked = [n for n, v in (("left", s.get("l", 1)), ("centre", s.get("c", 1)),
-                              ("right", s.get("r", 1))) if v]
+    blocked = []
+    for name, key in (("left", "l"), ("centre", "c"), ("right", "r")):
+        v = s.get(key, 1)
+        if not isinstance(v, int):
+            continue
+        if key in SONAR_DEAD:
+            # Only believe this channel if it rises clearly above the
+            # fixed figure it always reports.
+            if v > SONAR_BASE.get(key, 0) + 8:
+                blocked.append(name)
+        elif v:
+            blocked.append(name)
     if blocked:
         return ("refused: sonar sees something to the %s. Turn away before driving."
                 % "/".join(blocked))
@@ -658,6 +701,17 @@ def main():
         say("head    : sound follower %s (head reg 8 = %s)"
             % ("on" if (h or 0) & 0x80 else "OFF", h))
         call(a="reg", m=1, r=9)         # clear stale touch/sound bits
+
+        calibrate_sonar()
+        if SONAR_DEAD:
+            names = {"l": "left", "c": "centre", "r": "right"}
+            say("sonar   : %s stuck at %s with nothing in front - ignoring it"
+                % ("/".join(names[k] for k in sorted(SONAR_DEAD)),
+                   "/".join(str(SONAR_BASE[k]) for k in sorted(SONAR_DEAD))))
+            say("          (something fixed is in front of that sensor, or it")
+            say("           is dead - check what overhangs the base)")
+        else:
+            say("sonar   : all three channels read clear")
 
         wedged, hipval = base_wedged()
         say("base    : %s (hip reg = %s)"
