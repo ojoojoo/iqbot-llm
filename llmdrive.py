@@ -556,6 +556,12 @@ def nudge(recent):
     # Name the neglected families explicitly. "Be more varied" is advice a
     # model cannot act on; "you have not moved your arms or head" is.
     hints = {
+        # "moving" MUST be here. Without it the nudges could only ever push
+        # the robot away from driving and never back, so once it drifted
+        # into gesturing and lights it stopped exploring altogether - which
+        # is exactly what happened the first time this was written.
+        "moving": "You have not actually gone anywhere in a while. Drive or "
+                  "spin - you are meant to be exploring, not posing.",
         "gesturing": "You have not moved your head, arms or body in a while - "
                      "you have a head that pans and tilts, two arms, and a hip "
                      "that sits and stands.",
@@ -566,10 +572,26 @@ def nudge(recent):
         "seeing": "You have not used the camera in a while, so you are "
                   "exploring blind. Looking would tell you where you are.",
     }
+
+    # One hint, not five. Listing every neglected family at once buries the
+    # turn in instructions and the model just picks the last thing it read.
+    # Nudge only toward whichever family has gone longest untouched.
     if len(recent) >= 3:
-        for fam, text in hints.items():
-            if fam not in window:
-                out.append(text)
+        def staleness(fam):
+            for back, f in enumerate(reversed(window), 1):
+                if f == fam:
+                    return back
+            return 99
+        worst = max(hints, key=staleness)
+        if staleness(worst) > 3:
+            out.append(hints[worst])
+
+    # Spinning is in the "moving" family but goes nowhere, so a robot that
+    # only ever spins satisfies the family check while staying on the spot
+    # for the whole run. Going somewhere is tracked on its own.
+    if len(recent) >= 5 and "drive_forward" not in recent[-8:]:
+        out.append("You have been turning on the spot but have not actually "
+                   "driven anywhere. Drive forward and see somewhere new.")
 
     # And if it has been doing only one thing, say so outright.
     if len(window) >= 6 and len(set(window)) == 1:
